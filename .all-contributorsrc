@@ -1580,6 +1580,26 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "solid-pixel",
+      "name": "Alessandro Benassi",
+      "avatar_url": "https://avatars.githubusercontent.com/u/18260178?v=4",
+      "profile": "https://github.com/solid-pixel",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
+      "login": "mikomiel",
+      "name": "Mikołaj Mielczarek",
+      "avatar_url": "https://avatars.githubusercontent.com/u/86711023?v=4",
+      "profile": "https://github.com/mikomiel",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,
