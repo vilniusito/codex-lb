@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Container, Mapping
 from dataclasses import dataclass
@@ -240,6 +241,10 @@ def _project_account_neutral_replay_item(
         return item
     if item_type is not None and not isinstance(item_type, str):
         return item
+    if item_type == "agent_message":
+        # Only same-owner context proofs accept these opaque input items.
+        # Preserve their complete shape for validation; they are not portable.
+        return item
     if item_type == "reasoning" or (
         item_type in _ACCOUNT_NEUTRAL_REPLAY_OMITTED_ITEM_TYPES and item.get("status") == "completed"
     ):
@@ -312,14 +317,21 @@ def responses_input_suffix_retains_prior_output(
     *,
     stored_count: int,
     canonical_lite_developer_index: int | None = None,
+    allow_same_owner_agent_messages: bool = False,
 ) -> bool:
     """Prove that a stored input prefix is followed by prior output and new input."""
 
     if stored_count <= 0 or len(input_items) <= stored_count:
         return False
+    if allow_same_owner_agent_messages:
+        normalized = _same_owner_proof_items(input_items)
+        if normalized is None:
+            return False
+        input_items = normalized
     prefix_state = _direct_tool_call_prefix_state(
         input_items[:stored_count],
         canonical_lite_developer_index=canonical_lite_developer_index,
+        allow_same_owner_messages=allow_same_owner_agent_messages,
     )
     if prefix_state is None:
         return False
@@ -374,7 +386,7 @@ def responses_input_suffix_retains_prior_output(
             fresh_followup_count = 0
             fresh_followup_is_user_message = False
             continue
-        if _is_fresh_followup_input(item):
+        if _is_fresh_followup_input(item) or (allow_same_owner_agent_messages and _is_same_owner_agent_message(item)):
             if not retained_output_seen or pending_suffix_calls:
                 return False
             fresh_followup_seen = True
@@ -402,19 +414,42 @@ def responses_input_suffix_matches_pending_tool_calls(
     stored_count: int,
     pending_tool_calls: Mapping[str, str],
     canonical_lite_developer_index: int | None = None,
+    allow_same_owner_agent_messages: bool = False,
 ) -> bool:
     """Prove the suffix exactly settles the durable prior-response call manifest."""
 
     if stored_count <= 0 or len(input_items) <= stored_count or not pending_tool_calls:
         return False
+    if allow_same_owner_agent_messages:
+        normalized = _same_owner_proof_items(input_items)
+        if normalized is None:
+            return False
+        input_items = normalized
     prefix_state = _direct_tool_call_prefix_state(
         input_items[:stored_count],
         allow_historical_developer_interleave=True,
         canonical_lite_developer_index=canonical_lite_developer_index,
+        allow_same_owner_messages=allow_same_owner_agent_messages,
     )
     if prefix_state is None or prefix_state[0] or prefix_state[1] & pending_tool_calls.keys():
         return False
     suffix = input_items[stored_count:]
+    if allow_same_owner_agent_messages:
+        # These messages only surround the exact manifest below. They cannot
+        # substitute for a missing result or interrupt a parallel batch.
+        while (
+            suffix
+            and isinstance(suffix[0], dict)
+            and _same_owner_plaintext_message(suffix[0], "assistant")
+            and suffix[0].get("phase") == "commentary"
+        ):
+            suffix = suffix[1:]
+        while suffix and (
+            _is_same_owner_agent_message(suffix[-1])
+            or _same_owner_plaintext_message(suffix[-1], "user")
+            or _same_owner_plaintext_message(suffix[-1], "developer")
+        ):
+            suffix.pop()
     if (
         len(suffix) == 3
         and isinstance(suffix[1], dict)
@@ -444,11 +479,108 @@ def responses_input_suffix_matches_pending_tool_calls(
     return suffix_calls == expected and suffix_outputs == expected
 
 
+def _same_owner_proof_items(input_items: list[JsonValue]) -> list[JsonValue] | None:
+    """Validate desktop annotations in a copy used only to prove same-owner context.
+
+    Never serialize this copy: dispatch retains the original metadata, IDs and
+    encrypted content. Cross-account proof does not use this normalization.
+    """
+    normalized: list[JsonValue] = []
+    for item in input_items:
+        if not isinstance(item, dict):
+            return None
+        if item.get("type") in ("function_call", "custom_tool_call") and "namespace" in item:
+            if not _is_nonblank_string(item["namespace"]):
+                return None
+            item = {key: value for key, value in item.items() if key != "namespace"}
+        metadata = item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)
+        if metadata is None:
+            normalized.append(item)
+            continue
+        if not isinstance(metadata, dict) or metadata.keys() - {"turn_id", "create_time", "content_item_kinds"}:
+            return None
+        if "turn_id" in metadata and not _is_nonblank_string(metadata["turn_id"]):
+            return None
+        if "create_time" in metadata:
+            stamp = metadata["create_time"]
+            if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+                return None
+            try:
+                if not math.isfinite(stamp) or stamp <= 0:
+                    return None
+            except OverflowError:
+                return None
+        if "content_item_kinds" in metadata:
+            kinds = metadata["content_item_kinds"]
+            if not isinstance(kinds, list) or not kinds or not all(_is_nonblank_string(kind) for kind in kinds):
+                return None
+        proof_item = {key: value for key, value in item.items() if key != _INTERNAL_CHAT_MESSAGE_METADATA_FIELD}
+        if "turn_id" in metadata:
+            proof_item[_INTERNAL_CHAT_MESSAGE_METADATA_FIELD] = {"turn_id": metadata["turn_id"]}
+        normalized.append(proof_item)
+    return normalized
+
+
+def _same_owner_plaintext_message(item: JsonValue, role: str) -> bool:
+    """Recognize retained plaintext without granting account portability."""
+    if not isinstance(item, dict) or item.get("role") != role:
+        return False
+    item_type = item.get("type")
+    if item_type is not None and item_type != "message":
+        return False
+    if not (
+        (item.get("id") is None or _is_nonblank_string(item.get("id")))
+        and _input_item_has_only_known_fields(item, cast(str | None, item_type))
+        and _internal_chat_message_metadata_is_account_neutral(item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD))
+        and _message_has_valid_account_neutral_content(item)
+    ):
+        return False
+    content = item.get("content")
+    return isinstance(content, str) or (
+        isinstance(content, list)
+        and all(
+            isinstance(part, dict) and _is_one_of(part.get("type"), {"input_text", "output_text", "text", "refusal"})
+            for part in content
+        )
+    )
+
+
+def _is_same_owner_agent_message(item: JsonValue) -> bool:
+    """Recognize opaque Codex subagent input without claiming account portability."""
+    if not isinstance(item, dict) or item.get("type") != "agent_message":
+        return False
+    if item.keys() - {"type", "id", "author", "recipient", "content", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD}:
+        return False
+    if not _is_nonblank_string(item.get("author")) or not _is_nonblank_string(item.get("recipient")):
+        return False
+    if "id" in item and not _is_nonblank_string(item["id"]):
+        return False
+    metadata = item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)
+    if metadata is not None and not isinstance(metadata, dict):
+        return False
+    content = item.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    for part in content:
+        if not isinstance(part, dict):
+            return False
+        if part.get("type") == "input_text":
+            if part.keys() != {"type", "text"} or not _is_nonblank_string(part.get("text")):
+                return False
+        elif part.get("type") == "encrypted_content":
+            if part.keys() != {"type", "encrypted_content"} or not _is_nonblank_string(part.get("encrypted_content")):
+                return False
+        else:
+            return False
+    return True
+
+
 def _direct_tool_call_prefix_state(
     input_items: list[JsonValue],
     *,
     allow_historical_developer_interleave: bool = False,
     canonical_lite_developer_index: int | None = None,
+    allow_same_owner_messages: bool = False,
 ) -> tuple[deque[tuple[str, str]], set[str]] | None:
     pending_calls: deque[tuple[str, str]] = deque()
     seen_call_ids: set[str] = set()
@@ -465,6 +597,8 @@ def _direct_tool_call_prefix_state(
             return None
         item_type = item_type_value if isinstance(item_type_value, str) else None
         if item.get("role") == "developer" and item_type != "additional_tools":
+            if allow_same_owner_messages and not pending_calls and _same_owner_plaintext_message(item, "developer"):
+                continue
             developer_message_is_transparent = _historical_pending_developer_message_is_transparent(
                 item,
                 item_type=item_type,
@@ -753,6 +887,112 @@ def responses_payload_is_account_neutral_fresh_replay(payload: Mapping[str, Json
     if tools is None:
         return True
     return _tools_are_account_neutral(tools)
+
+
+def responses_payload_is_retained_context_replay(payload: Mapping[str, JsonValue]) -> bool:
+    """Validate an opt-in intact replay; this does not prove history completeness.
+
+    The caller must separately prove the durable prefix/output boundary and
+    quota loss. This validation copy is never sent upstream: the original IDs,
+    desktop annotations, encrypted context and all visible content are retained.
+    Unknown or hosted resources still use the strict account-neutral checks.
+    """
+    items = payload.get("input")
+    if not isinstance(items, list) or not items:
+        return False
+    normalized = _same_owner_proof_items(items)
+    if normalized is None:
+        return False
+    validation_items: list[JsonValue] = []
+    for value in normalized:
+        if not isinstance(value, dict):
+            return False
+        item = {key: val for key, val in value.items() if key != _INTERNAL_CHAT_MESSAGE_METADATA_FIELD}
+        item_type = item.get("type")
+        if item_type == "agent_message":
+            if not _is_same_owner_agent_message(item):
+                return False
+            # Only recognized inline text/ciphertext was accepted above.
+            continue
+        if item_type in ("reasoning", "compaction"):
+            allowed = {"type", "id", "encrypted_content"}
+            if item_type == "reasoning":
+                allowed |= {"summary", "content", "status"}
+            if item.keys() - allowed or ("id" in item and not _is_nonblank_string(item["id"])):
+                return False
+            if item_type == "compaction" or "encrypted_content" in item:
+                if not _is_nonblank_string(item.get("encrypted_content")):
+                    return False
+            if item.get("status") not in (None, "completed"):
+                return False
+            for field, part_type in (("summary", "summary_text"), ("content", "reasoning_text")):
+                parts = item.get(field, [])
+                if not isinstance(parts, list) or not all(
+                    isinstance(part, dict)
+                    and set(part) == {"type", "text"}
+                    and part["type"] == part_type
+                    and isinstance(part["text"], str)
+                    for part in parts
+                ):
+                    return False
+            continue
+        if item_type == "additional_tools":
+            tools = _retained_context_validation_tools(item.get("tools"))
+            if tools is None:
+                return False
+            item["tools"] = tools
+        item.pop("id", None)
+        validation_items.append(item)
+    validation_payload = {**payload, "input": validation_items}
+    stream_options = validation_payload.pop("stream_options", None)
+    if stream_options is not None and stream_options != {"reasoning_summary_delivery": "sequential_cutoff"}:
+        return False
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict) and "context" in reasoning:
+        if reasoning["context"] != "all_turns":
+            return False
+        validation_payload["reasoning"] = {key: val for key, val in reasoning.items() if key != "context"}
+    metadata = payload.get("client_metadata")
+    if isinstance(metadata, dict):
+        desktop_fields = {
+            "turn_id",
+            "session_id",
+            "thread_id",
+            "root_turn_id",
+            "mcp_attribution",
+            "guardian_credits_requested",
+        }
+        if any(key in desktop_fields and not isinstance(value, str) for key, value in metadata.items()):
+            return False
+        validation_payload["client_metadata"] = {key: val for key, val in metadata.items() if key not in desktop_fields}
+    if payload.get("tools") is not None:
+        tools = _retained_context_validation_tools(payload["tools"])
+        if tools is None:
+            return False
+        validation_payload["tools"] = tools
+    return responses_payload_is_account_neutral_fresh_replay(validation_payload)
+
+
+def _retained_context_validation_tools(tools: JsonValue) -> list[JsonValue] | None:
+    """Validate one-level desktop namespaces without changing wire declarations."""
+    if not isinstance(tools, list):
+        return None
+    flattened: list[JsonValue] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            return None
+        if tool.get("type") != "namespace":
+            flattened.append(tool)
+            continue
+        if (
+            tool.keys() - {"type", "name", "description", "tools"}
+            or not _is_nonblank_string(tool.get("name"))
+            or ("description" in tool and not isinstance(tool["description"], str))
+            or not _tools_are_account_neutral(tool.get("tools"))
+        ):
+            return None
+        flattened.extend(cast(list[JsonValue], tool["tools"]))
+    return flattened if _tools_are_account_neutral(flattened) else None
 
 
 def _reasoning_config_is_account_neutral(reasoning: JsonValue | None) -> bool:

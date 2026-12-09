@@ -95,15 +95,17 @@ async def seed_pool(
 
 
 @pytest.mark.parametrize("suffix", ["", "/"])
-async def test_desktop_usage_returns_pool_with_original_account_envelope(async_client, db_setup, suffix):
-    await seed_pool()
+@pytest.mark.parametrize(("second_plan", "weekly_used"), [("pro", 30), ("team", 60)])
+async def test_desktop_usage_returns_pool_with_original_account_envelope(
+    async_client, db_setup, suffix, second_plan, weekly_used
+):
+    await seed_pool(second_plan=second_plan)
     response = await async_client.get(f"/api/codex/desktop/usage{suffix}", headers=HEADERS)
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["rate_limit"]["allowed"] is True
     assert payload["rate_limit"]["limit_reached"] is False
-    # Existing weekly capacities are 7,560 for Plus and 50,400 for Pro.
-    assert payload["rate_limit"]["secondary_window"]["used_percent"] == 30
+    assert payload["rate_limit"]["secondary_window"]["used_percent"] == weekly_used
     for field in (
         "user_id",
         "account_id",

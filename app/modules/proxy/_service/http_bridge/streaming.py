@@ -274,6 +274,7 @@ from app.modules.proxy.replay_safety import (
     responses_input_suffix_matches_pending_tool_calls,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    responses_payload_is_retained_context_replay,
 )
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 
@@ -469,6 +470,7 @@ class _VerifiedDurableFullResend:
             replay_projection.input_items,
             stored_count=replay_projection.stored_prefix_count,
             canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+            allow_same_owner_agent_messages=True,
         ) or (
             pending_tool_calls is not None
             and responses_input_suffix_matches_pending_tool_calls(
@@ -476,6 +478,7 @@ class _VerifiedDurableFullResend:
                 stored_count=replay_projection.stored_prefix_count,
                 pending_tool_calls=pending_tool_calls,
                 canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+                allow_same_owner_agent_messages=True,
             )
         )
         if not safe_fresh_context:
@@ -1596,11 +1599,14 @@ class _HTTPBridgeStreamingMixin:
         def replay_projection_retains_required_context(
             replay_projection: AccountNeutralReplayProjection,
             lookup: DurableBridgeLookup,
+            *,
+            same_owner: bool = True,
         ) -> bool:
             return responses_input_suffix_retains_prior_output(
                 replay_projection.input_items,
                 stored_count=replay_projection.stored_prefix_count,
                 canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+                allow_same_owner_agent_messages=same_owner,
             ) or (
                 lookup.latest_pending_tool_calls is not None
                 and responses_input_suffix_matches_pending_tool_calls(
@@ -1608,12 +1614,15 @@ class _HTTPBridgeStreamingMixin:
                     stored_count=replay_projection.stored_prefix_count,
                     pending_tool_calls=lookup.latest_pending_tool_calls,
                     canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+                    allow_same_owner_agent_messages=same_owner,
                 )
             )
 
         def classify_durable_full_resend(
             lookup: DurableBridgeLookup,
         ) -> tuple[int | None, str | None, bool, _AccountNeutralReplayRejection | None]:
+            nonlocal durable_full_resend_retains_required_context_cache
+            durable_full_resend_retains_required_context_cache = None
             anchor_rejection = _durable_full_resend_anchor_rejection(
                 payload,
                 lookup,
@@ -1633,6 +1642,11 @@ class _HTTPBridgeStreamingMixin:
             )
             safe_fresh_context = False
             if replay_projection is not None:
+                # Same-owner desktop proofs are broader than cross-account
+                # proofs. Never reuse their result as permission to move input.
+                durable_full_resend_retains_required_context_cache = replay_projection_retains_required_context(
+                    replay_projection, lookup, same_owner=False
+                )
                 safe_fresh_context = replay_projection_retains_required_context(replay_projection, lookup)
             return stored_count, lookup.latest_input_full_fingerprint, safe_fresh_context, None
 
@@ -1648,7 +1662,6 @@ class _HTTPBridgeStreamingMixin:
             and durable_full_resend_anchor_count is not None
             and isinstance(payload.input, list)
         ):
-            durable_full_resend_retains_required_context_cache = durable_full_resend_has_safe_fresh_context
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 cast(list[JsonValue], payload.input),
                 stored_count=durable_full_resend_anchor_count,
@@ -1657,9 +1670,9 @@ class _HTTPBridgeStreamingMixin:
                 durable_full_resend_fresh_payload = _http_bridge_payload_without_previous_response_id(
                     payload
                 ).model_copy(update={"input": replay_projection.input_items})
-                durable_full_resend_is_account_neutral = _http_bridge_payload_is_account_neutral_fresh_replay(
-                    durable_full_resend_fresh_payload
-                )
+                durable_full_resend_is_account_neutral = bool(
+                    durable_full_resend_retains_required_context_cache
+                ) and _http_bridge_payload_is_account_neutral_fresh_replay(durable_full_resend_fresh_payload)
                 if durable_lookup is not None:
                     try:
                         _fresh_state, fresh_replay_text = prepare_bridge_request(
@@ -2127,6 +2140,7 @@ class _HTTPBridgeStreamingMixin:
                 durable_full_resend_retains_required_context_cache = replay_projection_retains_required_context(
                     eligibility_projection,
                     durable_lookup,
+                    same_owner=False,
                 )
             if not durable_full_resend_retains_required_context_cache:
                 durable_full_resend_context_rejection = "missing_prior_output"
@@ -2276,6 +2290,11 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if payload.previous_response_id is not None or rewritten_file_account_id is not None:
                 return False
+            if durable_full_resend_proof is not None:
+                # This unanchored body is authorized only for its durable
+                # owner. Account-neutral recovery has its own projection
+                # and eligibility check; retirement cannot bypass them.
+                return False
             retiring_account_id = request_state.preferred_account_id
             if durable_lookup is None or retiring_account_id is None:
                 # Nothing durable to retire: the owner came from the
@@ -2322,13 +2341,44 @@ class _HTTPBridgeStreamingMixin:
             durable_lookup = None
             return True
 
-        def owner_unavailable_allows_account_neutral_replay(exc: ProxyResponseError) -> bool:
-            if not _http_bridge_is_previous_response_owner_unavailable(exc):
+        async def owner_unavailable_allows_account_neutral_replay(exc: ProxyResponseError) -> bool:
+            nonlocal durable_full_resend_fresh_payload
+            owner_unavailable = _http_bridge_is_previous_response_owner_unavailable(exc)
+            error_code, _ = _proxy_error_code_message(exc)
+            quota_policy_conflict = exc.status_code == 503 and error_code == "continuity_owner_policy_conflict"
+            if not owner_unavailable and not quota_policy_conflict:
                 return False
             rejection = classify_account_neutral_replay_rejection()
-            if rejection is None:
+            if rejection is None and owner_unavailable:
                 return True
-            record_account_neutral_replay_rejection(rejection)
+            # Catalog filtering can report an exhausted owner as a policy
+            # conflict. Only the quota-proven, opt-in path below may recover
+            # that error; policy rejection alone grants no replay authority.
+            if (
+                settings.quota_failover_retained_context_enabled
+                and rewritten_file_account_id is None
+                and durable_lookup is not None
+                and durable_full_resend_proof is not None
+                and durable_full_resend_proof.matches(payload, durable_lookup)
+                and request_state.preferred_account_id == durable_lookup.account_id
+                and payload.previous_response_id in (None, durable_lookup.latest_response_id)
+            ):
+                retained_payload = _http_bridge_payload_without_previous_response_id(payload)
+                if responses_payload_is_retained_context_replay(
+                    retained_payload.to_replay_safety_payload()
+                ) and await self._owner_selection_loss_is_quota_caused(durable_lookup.account_id):
+                    durable_full_resend_fresh_payload = retained_payload
+                    _log_http_bridge_event(
+                        "quota_owner_retained_context_replay",
+                        bridge_session_key,
+                        account_id=durable_lookup.account_id,
+                        model=payload.model,
+                        detail="outcome=intact_full_resend_without_anchor",
+                        owner_check_applied=True,
+                    )
+                    return True
+            if rejection is not None:
+                record_account_neutral_replay_rejection(rejection)
             return False
 
         def switch_to_account_neutral_replay(
@@ -2524,7 +2574,9 @@ class _HTTPBridgeStreamingMixin:
                     request_stage=request_state.request_stage,
                     preferred_account_id=request_state.preferred_account_id,
                     preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
-                    fallback_on_preferred_account_unavailable=not file_required_preferred_account,
+                    fallback_on_preferred_account_unavailable=not (
+                        file_required_preferred_account or durable_full_resend_proof is not None
+                    ),
                     request_usage_budget=request_state.request_usage_budget,
                     request_deadline=request_deadline,
                     session_header_fallback_key=session_header_fallback_key,
@@ -2547,7 +2599,7 @@ class _HTTPBridgeStreamingMixin:
                     setattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, True)
                 if switch_model_transition_to_account_neutral_fork(exc):
                     continue
-                if not owner_unavailable_allows_account_neutral_replay(exc):
+                if not await owner_unavailable_allows_account_neutral_replay(exc):
                     if await retire_unavailable_continuity_owner(exc):
                         continue
                     exc_code, _exc_message = _proxy_error_code_message(exc)
@@ -2652,7 +2704,7 @@ class _HTTPBridgeStreamingMixin:
                         default_message="HTTP bridge owner request failed",
                     )
                     return
-                owner_forward_fresh_replay = owner_unavailable_allows_account_neutral_replay(exc)
+                owner_forward_fresh_replay = await owner_unavailable_allows_account_neutral_replay(exc)
                 if owner_forward_fresh_replay:
                     switch_to_account_neutral_replay()
                 should_attempt_previous_response_recovery = not owner_forward_fresh_replay and (
@@ -2830,7 +2882,7 @@ class _HTTPBridgeStreamingMixin:
                             defer_account_health_writes=request_state.api_key_reservation is not None,
                         )
                     except ProxyResponseError as capacity_exc:
-                        if owner_unavailable_allows_account_neutral_replay(capacity_exc):
+                        if await owner_unavailable_allows_account_neutral_replay(capacity_exc):
                             switch_to_account_neutral_replay()
                             owner_forward_fresh_replay = True
                             continue
@@ -3788,7 +3840,7 @@ class _HTTPBridgeStreamingMixin:
                 and verified_stale_anchor_operation_fenced
                 and request_state.response_event_count == 0
                 and request_state.replay_count == 0
-                and durable_full_resend_retains_required_context()
+                and durable_full_resend_has_safe_fresh_context
             )
             previous_response_rejected_full_resend = (
                 explicit_previous_response_rejection
@@ -3802,7 +3854,7 @@ class _HTTPBridgeStreamingMixin:
                 and not verified_stale_anchor_operation_fenced
                 and request_state.response_event_count == 0
                 and request_state.replay_count == 0
-                and durable_full_resend_retains_required_context()
+                and durable_full_resend_has_safe_fresh_context
             )
             should_attempt_context_overflow_fresh_turn_recovery = (
                 is_context_overflow
