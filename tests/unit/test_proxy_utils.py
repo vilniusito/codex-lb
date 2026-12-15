@@ -5601,6 +5601,7 @@ async def test_compact_synthesized_turn_state_allows_file_pin_routing(monkeypatc
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
+    service._durable_bridge = SimpleNamespace(lookup_turn_state_target=AsyncMock(return_value=None))
     account = _make_account("acc_compact_file_pin_synth")
     seen_selection: dict[str, object] = {}
 
